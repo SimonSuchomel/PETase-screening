@@ -1,0 +1,9 @@
+assay_id,fail_reason
+A105,Detector_saturation
+A077,Detector_saturation
+A140,Precipitation
+A006,Precipitation
+A119,Bubble_artifact
+A109,Bubble_artifact
+A131,Pipetting_error
+A060,Pipetting_error

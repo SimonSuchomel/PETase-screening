@@ -1,0 +1,253 @@
+---
+title: "PETase Screening Project"
+format: gfm
+execute:
+  echo: false
+  warning: false
+  message: false
+  fig-width: 8
+  fig-height: 4.8
+  fig-dpi: 200
+---
+
+```{r step1-load-raw}
+#| include: false
+
+library(tidyverse)
+
+# Step 1: Load raw files (the two '#' lines in assay_results.tsv were spotted via View File)
+assay_raw <- read_tsv("data/assay_results.tsv", comment = "#")
+stab_raw  <- read_csv("data/stability_data.csv")
+variants  <- read_csv("data/variants.csv")
+qc        <- read_csv("data/qc_failed.csv")
+```
+
+```{r step2-explore}
+#| include: false
+
+# Step 2: Explore raw data before cleaning
+
+# A. Dimensions and column types (activity_u_mg and tm_c load as text)
+glimpse(variants)
+glimpse(assay_raw)
+glimpse(stab_raw)
+glimpse(qc)
+
+# B. Overview of categories (design balance, temperatures, QC fail reasons)
+variants  |> count(region, design_method)
+assay_raw |> count(temp_c)
+qc        |> count(fail_reason)
+
+# C. Convert text to numbers (text codes turn into NA)
+assay_check <- assay_raw |>
+  mutate(act_num = as.numeric(activity_u_mg))
+
+stab_check <- stab_raw |>
+  mutate(tm_num = as.numeric(tm_c))
+
+# Inspect text codes: ND (3x), below_LOD (2x), and "-" in tm_c (3x)
+assay_check |> filter(is.na(act_num))
+stab_check  |> filter(is.na(tm_num))
+stab_check  |> filter(is.na(expression_mg_l))   # 0 missing values
+
+# D. Summary BEFORE QC removal (min = -14.2, median = 62.7, mean = 84.0, max = 1245.0)
+assay_check |>
+  summarise(
+    min    = min(act_num, na.rm = TRUE),
+    median = median(act_num, na.rm = TRUE),
+    mean   = round(mean(act_num, na.rm = TRUE), 1),
+    max    = max(act_num, na.rm = TRUE)
+  )
+
+# Inspect all 8 rows flagged in qc_failed.csv (what values and why)
+inner_join(assay_check, qc, by = "assay_id") |>
+  select(assay_id, variant_id, temp_c, act_num, fail_reason) |>
+  arrange(act_num)
+
+# Summary AFTER excluding only QC-flagged assays (no arbitrary cutoff)
+# -> min = 1.0, median = 61.0, mean = 58.1, max = 139.6 U/mg
+anti_join(assay_check, qc, by = "assay_id") |>
+  summarise(
+    min    = min(act_num, na.rm = TRUE),
+    median = median(act_num, na.rm = TRUE),
+    mean   = round(mean(act_num, na.rm = TRUE), 1),
+    max    = max(act_num, na.rm = TRUE)
+  )
+
+# Quick min / median / max check for stability_data.csv
+stab_check |>
+  summarise(
+    tm_min      = min(tm_num, na.rm = TRUE),
+    tm_median   = median(tm_num, na.rm = TRUE),
+    tm_max      = max(tm_num, na.rm = TRUE),
+    expr_min    = min(expression_mg_l, na.rm = TRUE),
+    expr_median = median(expression_mg_l, na.rm = TRUE),
+    expr_max    = max(expression_mg_l, na.rm = TRUE)
+  )
+
+# E. Check duplicate IDs (each line returned 0 rows)
+variants  |> count(variant_id)         |> filter(n > 1)
+stab_raw  |> count(variant_id)         |> filter(n > 1)
+qc        |> count(assay_id)           |> filter(n > 1)
+assay_raw |> count(assay_id)           |> filter(n > 1)
+assay_raw |> count(variant_id, temp_c) |> filter(n > 1)
+
+# F. Check missing and orphan IDs across tables
+anti_join(variants,  assay_raw, by = "variant_id")  # V072–V075 missing
+anti_join(variants,  stab_raw,  by = "variant_id")  # V072–V075 missing
+anti_join(assay_raw, variants,  by = "variant_id")  # 0 orphan rows
+anti_join(stab_raw,  variants,  by = "variant_id")  # 0 orphan rows
+anti_join(qc,        assay_raw, by = "assay_id")    # 0 orphan rows
+```
+
+```{r step3-clean}
+# Step 3: Clean and merge tables using what Step 2 found
+
+# Reload with lab codes converted to NA
+assay <- read_tsv("data/assay_results.tsv", comment = "#",
+                  na = c("", "NA", "ND", "below_LOD"))
+stab  <- read_csv("data/stability_data.csv", na = c("", "NA", "-"))
+
+# Remove the 8 QC-failed assays
+assay_clean_long <- assay |>
+  filter(!assay_id %in% qc$assay_id)
+
+# Put 30 °C and 50 °C side by side
+assay_clean <- assay_clean_long |>
+  select(variant_id, temp_c, activity_u_mg) |>
+  pivot_wider(names_from = temp_c, values_from = activity_u_mg, names_prefix = "a")
+
+# Merge all tables and calculate retention (50 °C / 30 °C)
+dat <- variants |>
+  left_join(assay_clean, by = "variant_id") |>
+  left_join(stab, by = "variant_id") |>
+  mutate(retention = a50 / a30)
+
+# Tables for summaries and plots
+wt   <- filter(dat, variant_id == "WT")                 # reference baseline
+des  <- filter(dat, variant_id != "WT", !is.na(a50))    # 65 designs with valid 50 °C activity
+top3 <- des |> arrange(desc(a50)) |> slice_head(n = 3)  # recommended trio (V067, V010, V053)
+```
+
+```{r setup-style}
+#| include: false
+
+# Shared look for tables and figures
+options(knitr.kable.NA = "n/a")
+
+col_wt     <- "#0072B2"
+col_top    <- "#D55E00"
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      plot.title       = element_text(face = "bold"),
+      plot.subtitle    = element_text(colour = "grey35"),
+      panel.grid.minor = element_blank(),
+      legend.position  = "top"
+    )
+)
+```
+
+## 1. Data cleaning and top variants
+
+This report compares 75 PETase designs with the wild type (WT) at 30 °C and 50 °C to pick three variants for validation and to guide Round 2.
+
+- **Data:** Four files were downloaded from MetaCentrum into a local `data/` folder; all analysis was run locally in R.
+- **Cleaning:** two `#` comment rows skipped; `ND`, `below_LOD` and `-` set to `NA`. V072–V075 have no data.
+- **QC:** only the 8 assays in `qc_failed.csv` were removed (they cover all extreme, zero or negative values), so other valid assays were kept.
+- **Ranking:** WT keeps only 22% of its activity at 50 °C (22 vs 100 U/mg), so variants were ranked by 50 °C activity, with retention, Tm and expression as support.
+- **Top three:** **V067**, **V010** and **V053** reach 107.1–117.9 U/mg at 50 °C (4.9–5.4× WT) and retain 84–98% of 30 °C activity. V067 and V053 also exceed WT Tm (46.5 °C); V010 lacks Tm (minor risk).
+
+```{r table-top3}
+bind_rows(wt, top3) |>
+  select(variant_id, mutation, region, design_method, a30, a50, retention, tm_c, expression_mg_l) |>
+  mutate(retention = scales::percent(retention, accuracy = 1)) |>
+  knitr::kable(
+    align = "llllrrrrr",
+    col.names = c("Variant", "Mutation", "Region", "Method",
+                  "30 °C (U/mg)", "50 °C (U/mg)", "Retention", "Tm (°C)", "Expression (mg/L)"),
+    caption = "Table 1: Wild type and the three recommended variants."
+  )
+```
+
+```{r fig-scatter}
+#| fig-cap: "Activity at 30 °C vs 50 °C for the 59 variants with valid data at both temperatures."
+#| fig-alt: "Scatter plot of activity at 30 versus 50 degrees. WT is low at 50 degrees; V067, V010 and V053 are highlighted at the top."
+ggplot(dat, aes(x = a30, y = a50)) +
+  geom_hline(yintercept = wt$a50, linetype = "dashed", colour = "grey50") +
+  geom_abline(slope = 1, intercept = 0, colour = "grey85") +
+  geom_point(colour = "grey65", size = 2, alpha = 0.8) +
+  geom_point(data = wt, colour = col_wt, size = 3.5) +
+  geom_text(data = wt, aes(label = variant_id), vjust = 1.8, colour = col_wt, fontface = "bold") +
+  geom_point(data = top3, colour = col_top, size = 3.5) +
+  geom_text(data = top3, aes(label = variant_id), vjust = -1,
+            nudge_x = c(0, 6, -6), colour = col_top, fontface = "bold") +
+  expand_limits(x = 148, y = 128) +
+  labs(
+    subtitle = "Orange = recommended; blue = WT; dashed line = WT at 50 °C; grey line = no loss (50 = 30 °C)",
+    x = "Activity at 30 °C (U/mg)",
+    y = "Activity at 50 °C (U/mg)"
+)
+```
+
+## 2. Round 2 strategy
+
+To guide Round 2, performance at 50 °C was compared between protein regions and design methods.
+
+```{r fig-region}
+#| fig-alt: "Box and dot plot of 50 °C activity by region and design method. Active_Site designs sit near zero; ML_Model and Rational designs in Core, Loop and Surface sit above WT."
+#| fig-cap: "Activity at 50 °C by region and design method (65 designs). Dashed line = WT (22 U/mg)."
+ggplot(des, aes(x = region, y = a50)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey94") +
+  geom_jitter(aes(colour = design_method), width = 0.15, size = 2.2, alpha = 0.85) +
+  geom_hline(yintercept = wt$a50, linetype = "dashed", colour = "grey40") +
+  labs(x = NULL, y = "Activity at 50 °C (U/mg)", colour = "Design method") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+```{r table-round2}
+des |>
+  group_by(region, design_method) |>
+  summarise(
+    n          = n(),
+    median_a50 = round(median(a50), 2),
+    beats_wt   = paste0(sum(a50 > wt$a50), "/", n()),
+    .groups    = "drop"
+  ) |>
+  arrange(desc(median_a50)) |>
+  knitr::kable(
+    align = "llrrr",
+    col.names = c("Region", "Method", "n", "Median 50 °C (U/mg)", "Beats WT"),
+    caption = "Table 2: Median 50 °C activity and number of designs above WT, per region and method."
+  )
+```
+
+- **Region:** `Active_Site` is clearly worst (medians 1.0–4.35 U/mg; 1 of 14 designs above WT), whereas `Loop`, `Core` and `Surface` reach 16.75–73.6 U/mg.
+- **Method:** `Random` designs are weak (medians 1.0–26.0 U/mg; 8 of 21 above WT). Outside `Active_Site`, `ML_Model` beats WT in 17/18 cases and `Rational` in 15/17.
+- **Why a Rational trio, then ML?** Single best variants are all `Rational`, but by group median `ML_Model` leads in `Core` (73.6) and `Surface` (56.85), while `Rational` leads in `Loop` (68.7 vs 47.0). Both methods deserve a place.
+
+### Recommendations
+
+1. **Drop** `Active_Site` and deprioritize `Random` designs.
+2. **Focus** on `Core + ML_Model`, `Loop + Rational` and `Surface + ML_Model`.
+
+> Groups contain only 4–8 variants with one assay per temperature, so these are preliminary trends, not firm effects.
+
+## 3. Check against the raw files
+
+The two assays of **V067** were traced in the unmodified `data/assay_results.tsv`. Their values (139.6 and 117.9 U/mg) match this report, and neither ID appears in `data/qc_failed.csv`.
+
+```{r check}
+top_id <- top3$variant_id[1]
+
+assay_raw |>
+  filter(variant_id == top_id) |>
+  mutate(in_qc_failed = if_else(assay_id %in% qc$assay_id, "Yes", "No")) |>
+  knitr::kable(
+    align = "llrrl",
+    col.names = c("Assay ID", "Variant", "Temp (°C)", "Raw activity (U/mg)", "In qc_failed.csv"),
+    caption = "Table 3: Raw records of the top hit."
+  )
+```
